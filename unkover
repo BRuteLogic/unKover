@@ -2,14 +2,14 @@
 
 # unKover - 403 Access Bypass Tester by Brute Logic
 # Dependencies: curl
-# Usage: bash unkover <URL> [-j|--json] [--prefix /v2]
+# Usage: bash unkover <URL> [--prefix /v2] [-H "Header: value"] [-j|--json]
 # Live 403 bypass detection with optional JSON output
 
 # ---------------------------------------------------------------------------
 # CONFIG
 # ---------------------------------------------------------------------------
 
-TOOL="unKover v1.3 by Brute Logic - https://brutelogic.net"
+TOOL="unKover v1.4 by Brute Logic - https://brutelogic.net"
 JSON_MODE=false
 QUIET_MODE=false
 CONNECT_TIMEOUT=3
@@ -17,15 +17,25 @@ MAX_TIME=5
 
 URL=""
 PREFIX=""
+CUSTOM_HEADERS=()
 
 for arg in "$@"; do
     case "$arg" in
         -j|--json) JSON_MODE=true ;;
 	-q|--quiet) QUIET_MODE=true ;;
         --prefix) PREFIX_NEXT=1 ;;
-        *) [[ "$PREFIX_NEXT" == "1" ]] && PREFIX="$arg" && PREFIX_NEXT=0 || URL="$arg" ;;
+        -H|--header) HDR_NEXT=1 ;;
+
+        # pending --prefix or -H takes the next arg; anything else is the URL
+        *)
+            if [[ "$PREFIX_NEXT" == "1" ]]; then PREFIX="$arg"; PREFIX_NEXT=0
+            elif [[ "$HDR_NEXT" == "1" ]]; then CUSTOM_HEADERS+=("$arg"); HDR_NEXT=0
+            else URL="$arg"; fi ;;
     esac
 done
+
+# Turn any -H/--header values into curl args (empty when none given)
+CUSTOM_HDR=(); for _h in "${CUSTOM_HEADERS[@]}"; do CUSTOM_HDR+=(-H "$_h"); done
 
 # ---------------------------------------------------------------------------
 # PAYLOAD ARRAYS
@@ -149,16 +159,18 @@ header() {
 
 usage() {
     header
-    echo "Usage: bash unkover <URL> [--prefix /v2] [-j|--json]"
+    echo "Usage: bash unkover <URL> [--prefix /v2] [-H \"Header: value\"] [-j|--json]"
     echo ""
     echo "Arguments:"
-    echo "  URL        Target URL returning 403 (required)"
-    echo "  --prefix   Additional path prefix for API version bypass (optional)"
-    echo "  -j|--json  Output results in JSON format"
+    echo "  URL          Target URL returning 403 (required)"
+    echo "  --prefix     Additional path prefix for API version bypass (optional)"
+    echo "  -H|--header  Extra header on every request, repeatable (required/identifying header, not login creds)"
+    echo "  -j|--json    Output results in JSON format"
     echo ""
     echo "Examples:"
     echo "  bash unkover https://target.com/admin"
     echo "  bash unkover https://target.com/admin --prefix /v2"
+    echo "  bash unkover https://target.com/admin -H \"X-Bug-Bounty: user\""
     echo "  bash unkover https://target.com/admin -j | jq"
     echo ""
     exit 1
@@ -190,7 +202,7 @@ json_output() {
 
     printf '{"meta":{"tool":"%s","timestamp":"%s","elapsed_time":%d},"bypass":%s,"target":"%s","poc":%s,"findings":%s,"baseline":{"status":%s,"size":%s}}\n' \
     	"$TOOL" \
-    	"$(date '+%d-%b-%Y %H:%M:%S')" \
+    	"$(LC_TIME=C date -u '+%d-%b-%Y %H:%M:%S UTC')" \
     	"$elapsed" \
     	"$bypass" \
     	"$(json_str "$URL")" \
@@ -222,12 +234,14 @@ req() {
     shift
     local ua; ua=$(random_ua)
     local out
+    # --url forces URL context (curl has no -- end-of-opts); blocks arg injection if a non-http(s) URL is fed in
     out=$(curl -sk --compressed -o /dev/null -w "%{http_code} %{size_download}" \
         --connect-timeout "$CONNECT_TIMEOUT" \
         --max-time "$MAX_TIME" \
         -A "$ua" \
         "${BROWSER_HEADERS[@]}" \
-        "$@" "$url" 2>/dev/null) || out="000 0"
+        "${CUSTOM_HDR[@]}" \
+        "$@" --url "$url") || out="000 0"
     jitter
     echo "$out"
 }
@@ -248,6 +262,9 @@ json_str() {
     s="${s//\"/\\\"}"
     echo "$s"
 }
+
+# Shell-safe single-quote wrap for copy-pasteable PoC fields (json_str doesn't escape ')
+sq() { local s=${1//\'/\'\\\'\'}; printf "'%s'" "$s"; }
 
 # Extract base URL (scheme + host)
 get_base() { echo "$1" | sed 's|\(https\?://[^/]*\).*|\1|'; }
@@ -306,6 +323,11 @@ add_finding() {
     local size="$4"
     local poc="$5"
 
+    # mirror any -H/--header values into the PoC so it reproduces the exact request
+    local _h _ph=""
+    for _h in "${CUSTOM_HEADERS[@]}"; do _ph+=" -H $(sq "$_h")"; done
+    [[ -n "$_ph" ]] && poc="curl -i${_ph}${poc#curl -i}"
+
     # Skip if matches wildcard baseline
     is_wildcard "$status" "$size" && return
 
@@ -336,7 +358,7 @@ test_ip_headers() {
                 local req_json
                 req_json=$(printf '{"header":"%s","value":"%s"}' \
                     "$(json_str "$header")" "$(json_str "$ip")")
-                local poc="curl -i -H '${header}: ${ip}' '$(json_str "$url")'"
+                local poc="curl -i -H '${header}: ${ip}' $(sq "$url")"
                 add_finding "ip_header_spoof" "$req_json" "$s" "$z" "$poc"
             fi
         done
@@ -356,7 +378,7 @@ test_forwarded_header() {
         if is_bypass "$s"; then
             local req_json
             req_json=$(printf '{"header":"Forwarded","value":"%s"}' "$(json_str "$val")")
-            local poc="curl -i -H 'Forwarded: ${val}' '$(json_str "$url")'"
+            local poc="curl -i -H 'Forwarded: ${val}' $(sq "$url")"
             add_finding "forwarded_header" "$req_json" "$s" "$z" "$poc"
         fi
     done
@@ -373,7 +395,7 @@ test_method_tampering() {
         [[ "$method" != "HEAD" && "$z" -eq 0 ]] && continue
         if is_bypass "$s"; then
             local req_json; req_json=$(printf '{"method":"%s"}' "$method")
-            local poc="curl -i -X '${method}' '$(json_str "$url")'"
+            local poc="curl -i -X '${method}' $(sq "$url")"
             add_finding "method_tampering" "$req_json" "$s" "$z" "$poc"
         fi
     done
@@ -389,7 +411,7 @@ test_method_case() {
         local z; z=$(size_of "$res")
         if is_bypass "$s"; then
             local req_json; req_json=$(printf '{"method":"%s"}' "$method")
-            local poc="curl -i -X '${method}' '$(json_str "$url")'"
+            local poc="curl -i -X '${method}' $(sq "$url")"
             add_finding "method_case" "$req_json" "$s" "$z" "$poc"
         fi
     done
@@ -405,7 +427,7 @@ test_protocol_header() {
         local z; z=$(size_of "$res")
         if is_bypass "$s"; then
             local req_json; req_json=$(printf '{"header":"X-Forwarded-Proto","value":"%s"}' "$proto")
-            local poc="curl -i -H 'X-Forwarded-Proto: ${proto}' '$(json_str "$url")'"
+            local poc="curl -i -H 'X-Forwarded-Proto: ${proto}' $(sq "$url")"
             add_finding "protocol_header" "$req_json" "$s" "$z" "$poc"
         fi
     done
@@ -423,7 +445,7 @@ test_referer() {
         local z; z=$(size_of "$res")
         if is_bypass "$s"; then
             local req_json; req_json=$(printf '{"header":"Referer","value":"%s"}' "$(json_str "$referer")")
-            local poc="curl -i -H 'Referer: ${referer}' '$(json_str "$url")'"
+            local poc="curl -i -H $(sq "Referer: ${referer}") $(sq "$url")"
             add_finding "referer_trust" "$req_json" "$s" "$z" "$poc"
         fi
     done
@@ -443,7 +465,7 @@ test_header_override() {
             local req_json
             req_json=$(printf '{"header":"%s","value":"%s"}' \
                 "$(json_str "$header")" "$(json_str "$path")")
-            local poc="curl -i -H '${header}: ${path}' '$(json_str "$url")'"
+            local poc="curl -i -H $(sq "${header}: ${path}") $(sq "$url")"
             add_finding "header_override" "$req_json" "$s" "$z" "$poc"
         fi
     done
@@ -472,7 +494,7 @@ test_url_encoding() {
     local z; z=$(size_of "$res")
     if is_bypass "$s"; then
         local req_json; req_json=$(printf '{"path":"%s"}' "$(json_str "$mutated")")
-        local poc="curl -i --path-as-is '$(json_str "$mutated")'"
+        local poc="curl -i --path-as-is $(sq "$mutated")"
         add_finding "url_encoding" "$req_json" "$s" "$z" "$poc"
     fi
 
@@ -484,7 +506,7 @@ test_url_encoding() {
     s=$(status_of "$res"); z=$(size_of "$res")
     if is_bypass "$s"; then
         local req_json; req_json=$(printf '{"path":"%s"}' "$(json_str "$double")")
-        local poc="curl -i --path-as-is '$(json_str "$double")'"
+        local poc="curl -i --path-as-is $(sq "$double")"
         add_finding "url_encoding" "$req_json" "$s" "$z" "$poc"
     fi
 }
@@ -502,7 +524,7 @@ test_path_normalization() {
         local z; z=$(size_of "$res")
         if is_bypass "$s"; then
             local req_json; req_json=$(printf '{"path":"%s"}' "$(json_str "$mutated")")
-            local poc="curl -i --path-as-is '$(json_str "$mutated")'"
+            local poc="curl -i --path-as-is $(sq "$mutated")"
             add_finding "path_normalization" "$req_json" "$s" "$z" "$poc"
         fi
     done
@@ -514,13 +536,14 @@ test_http10() {
     local res; res=$(curl -sk --http1.0 -o /dev/null -w "%{http_code} %{size_download}" \
         --connect-timeout "$CONNECT_TIMEOUT" \
         --max-time "$MAX_TIME" \
-        "$url" 2>/dev/null) || res="000 0"
+        "${CUSTOM_HDR[@]}" \
+        --url "$url") || res="000 0"
     jitter
     local s; s=$(status_of "$res")
     local z; z=$(size_of "$res")
     if is_bypass "$s"; then
         local req_json; req_json=$(printf '{"protocol":"HTTP/1.0"}')
-        local poc="curl -i --http1.0 '$(json_str "$url")'"
+        local poc="curl -i --http1.0 $(sq "$url")"
         add_finding "http10_bypass" "$req_json" "$s" "$z" "$poc"
     fi
 }
@@ -535,7 +558,7 @@ test_hop_by_hop() {
         local z; z=$(size_of "$res")
         if is_bypass "$s"; then
             local req_json; req_json=$(printf '{"header":"%s"}' "$(json_str "$header")")
-            local poc="curl -i -H '${header}: bypass' -H 'Connection: ${header}' '$(json_str "$url")'"
+            local poc="curl -i -H '${header}: bypass' -H 'Connection: ${header}' $(sq "$url")"
             add_finding "hop_by_hop" "$req_json" "$s" "$z" "$poc"
         fi
     done
@@ -552,7 +575,7 @@ test_path_suffix() {
         local z; z=$(size_of "$res")
         if is_bypass "$s"; then
             local req_json; req_json=$(printf '{"path":"%s"}' "$(json_str "$mutated")")
-            local poc="curl -i --path-as-is '$(json_str "$mutated")'"
+            local poc="curl -i --path-as-is $(sq "$mutated")"
             add_finding "path_suffix" "$req_json" "$s" "$z" "$poc"
         fi
     done
@@ -577,7 +600,7 @@ test_api_version() {
         local z; z=$(size_of "$res")
         if is_bypass "$s"; then
             local req_json; req_json=$(printf '{"path":"%s"}' "$(json_str "$mutated")")
-            local poc="curl -i '$(json_str "$mutated")'"
+            local poc="curl -i $(sq "$mutated")"
             add_finding "api_version" "$req_json" "$s" "$z" "$poc"
         fi
     done
@@ -595,7 +618,7 @@ test_api_version() {
             local z; z=$(size_of "$res")
             if is_bypass "$s"; then
                 local req_json; req_json=$(printf '{"path":"%s"}' "$(json_str "$mutated")")
-                local poc="curl -i '$(json_str "$mutated")'"
+                local poc="curl -i $(sq "$mutated")"
                 add_finding "api_version" "$req_json" "$s" "$z" "$poc"
             fi
         done
@@ -608,6 +631,7 @@ test_api_version() {
 
 main() {
     [[ -z "$URL" ]] && usage
+    [[ "$URL" =~ ^https?:// ]] || usage
     START_TIME=$SECONDS
     $JSON_MODE || header
 
@@ -630,6 +654,7 @@ main() {
 
     # Run techniques — most specific/reliable first, stop at first bypass
     run_test "ip_header_spoof"     test_ip_headers       "$URL"
+    run_test "method_tampering"    test_method_tampering  "$URL"
     run_test "forwarded_header"    test_forwarded_header  "$URL"
     run_test "method_case"         test_method_case       "$URL"
     run_test "protocol_header"     test_protocol_header   "$URL"

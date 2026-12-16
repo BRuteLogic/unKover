@@ -27,13 +27,14 @@ Bash and curl are already on every Linux system. The script is short, readable, 
 ## Usage
 
 ```bash
-bash unkover <URL> [--prefix /v2] [-j|--json]
+bash unkover <URL> [--prefix /v2] [-H "Header: value"] [-j|--json]
 ```
 
 ### Arguments
 
 - `URL` — Target URL returning 403 or 401 (required)
 - `--prefix` — Additional path prefix to test (optional). Some servers protect `/admin` but not `/v2/admin` or `/api/admin`. Provide whatever prefix is relevant to the target.
+- `-H|--header` — Extra header sent on every request, repeatable. For a program-required or identifying header (e.g. `X-Bug-Bounty: user`), not a login/auth header (which would return 200 and leave no 403 to bypass).
 - `-j|--json` — Output results in JSON format
 
 ### Examples
@@ -41,6 +42,7 @@ bash unkover <URL> [--prefix /v2] [-j|--json]
 ```bash
 bash unkover https://target.com/admin
 bash unkover https://target.com/admin --prefix /v2
+bash unkover https://target.com/admin -H "X-Bug-Bounty: user"
 bash unkover https://target.com/admin -j | jq
 ```
 
@@ -89,7 +91,7 @@ The **K** in every tool name is the crown. Always uppercase. Always there.
 | Tool | Purpose |
 |------|---------|
 | **reKon** | Master orchestrator — runs the full recon pipeline |
-| **disKovery** | Subdomain discovery |
+| **disKover** | Subdomain discovery |
 | **reKover** | URL mapping (passive + brute + crawl) |
 | **unKover** | 403 bypass / access control evasion |
 
